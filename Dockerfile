@@ -11,8 +11,9 @@ COPY src ./src
 COPY scripts ./scripts
 COPY README.md ./
 
-# Copy pre-trained model artifacts (train separately before building the image)
-COPY data/processed ./data/processed
+# Copy data (and train from synthetic_sample.csv if pre-trained artifacts are absent, e.g. in CI)
+COPY data ./data
+RUN if [ ! -f data/processed/champion.json ]; then python scripts/train.py && rm -rf mlruns results; fi
 
 EXPOSE 8000
 
