@@ -61,9 +61,10 @@ class ShapExplainer:
         shap_vals = self.shap_values(X)
         mean_abs = np.abs(shap_vals).mean(axis=0)
         features = self.feature_names or [f"f{i}" for i in range(shap_vals.shape[1])]
-        return pd.DataFrame(  # type: ignore[no-any-return]
+        result: pd.DataFrame = pd.DataFrame(
             {"feature": features, "mean_abs_shap": mean_abs}
         ).sort_values("mean_abs_shap", ascending=False)
+        return result
 
     def local_explanation(
         self, X: pd.DataFrame, index: int, top_n: int = 5

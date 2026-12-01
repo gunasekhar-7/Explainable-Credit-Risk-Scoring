@@ -35,7 +35,7 @@ def bin_numeric(
     edges = np.asarray(edges, dtype=float)
     edges[0] = -np.inf
     edges[-1] = np.inf
-    binned = pd.cut(series, bins=edges, include_lowest=True, duplicates="drop")  # type: ignore[call-overload]
+    binned = pd.cut(series, bins=edges.tolist(), include_lowest=True, duplicates="drop")
     return binned, edges
 
 
@@ -92,10 +92,9 @@ def iv_strength(iv: float) -> str:
 
 def woe_monotonic(woe_df: pd.DataFrame) -> bool:
     """Check whether WoE values are monotonic across ordered bins."""
-    woes = woe_df["woe"].values
-    return bool(
-        np.all(np.diff(woes) >= 0) or np.all(np.diff(woes) <= 0)  # type: ignore[type-var, operator]
-    )
+    woes = np.asarray(woe_df["woe"], dtype=float)
+    diffs = np.diff(woes)
+    return bool(np.all(diffs >= 0) or np.all(diffs <= 0))
 
 
 def apply_woe_maps(
@@ -258,10 +257,10 @@ def enforce_monotonic_woe(
     degenerate = False
     changed = True
     while changed and len(woe_df) > min_bins:
-        woes = woe_df["woe"].values
-        diffs = np.diff(woes)  # type: ignore[type-var]
-        increasing = np.all(diffs >= 0)  # type: ignore[operator]
-        decreasing = np.all(diffs <= 0)  # type: ignore[operator]
+        woes = np.asarray(woe_df["woe"], dtype=float)
+        diffs = np.diff(woes)
+        increasing = bool(np.all(diffs >= 0))
+        decreasing = bool(np.all(diffs <= 0))
         if increasing or decreasing:
             changed = False
             break
@@ -312,7 +311,7 @@ def build_woe_maps(
                 woe_df, edges, degenerate = enforce_monotonic_woe(
                     woe_df, edges, min_bins=3, iv_threshold=IV_USELESS
                 )
-                binned = pd.cut(X[col], bins=edges, include_lowest=True, duplicates="drop")  # type: ignore[call-overload]
+                binned = pd.cut(X[col], bins=edges.tolist(), include_lowest=True, duplicates="drop")
                 woe_df, iv = compute_woe_iv(y, binned)
                 if degenerate or len(woe_df) >= bins_before:
                     break

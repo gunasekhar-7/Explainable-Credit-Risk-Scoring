@@ -27,11 +27,11 @@ def flag_missing(df: pd.DataFrame) -> pd.DataFrame:
 
 def drop_high_missing(
     df: pd.DataFrame, threshold: float = MISSING_THRESHOLD_DROP
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, list[str]]:
     """Drop columns with missing fraction above `threshold`."""
     missing_frac = df.isna().mean()
     to_drop = missing_frac[missing_frac > threshold].index.tolist()
-    return df.drop(columns=to_drop), to_drop  # type: ignore[return-value]
+    return df.drop(columns=to_drop), to_drop
 
 
 def median_impute_low_missing(
@@ -91,7 +91,7 @@ def clean(
     df = fix_types(df)
     df = categorical_missing_to_category(df)
     if drop_high_missing_cols:
-        df, _ = drop_high_missing(df)  # type: ignore[assignment]
+        df, _ = drop_high_missing(df)
     df = median_impute_low_missing(df)
     if winsorize_cols:
         df = winsorize(df)

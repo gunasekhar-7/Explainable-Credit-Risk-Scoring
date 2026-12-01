@@ -145,13 +145,13 @@ class Scorecard:
         if self.model is None:
             raise RuntimeError("Scorecard not fitted. Call fit() first.")
         X_sel = X_woe[self.features]
-        return self.model.predict_proba(X_sel)[:, 1]  # type: ignore[no-any-return]
+        return np.asarray(self.model.predict_proba(X_sel)[:, 1])
 
     def _log_odds(self, X_woe: pd.DataFrame) -> np.ndarray:
         if self.model is None:
             raise RuntimeError("Scorecard not fitted. Call fit() first.")
         X_sel = X_woe[self.features]
-        return self.model.decision_function(X_sel)  # type: ignore[no-any-return]
+        return np.asarray(self.model.decision_function(X_sel))
 
     def score(
         self,

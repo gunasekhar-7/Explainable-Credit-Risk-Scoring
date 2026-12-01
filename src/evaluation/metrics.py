@@ -59,7 +59,8 @@ def calibration_by_decile(
         observed=("y", "mean"),
         n=("y", "size"),
     )
-    return grouped.reset_index()  # type: ignore[no-any-return]
+    result: pd.DataFrame = grouped.reset_index()
+    return result
 
 
 def brier_score(y_true, y_score) -> float:
