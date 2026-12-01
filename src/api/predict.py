@@ -59,8 +59,8 @@ def _data_quality(applicant: dict) -> dict:
 class InferenceEngine:
     """Loads champion artifacts and produces /predict responses."""
 
-    def __init__(self, artifacts_dir: str | Path = _ARTIFACTS_DIR) -> None:
-        self.artifacts_dir = Path(artifacts_dir)
+    def __init__(self, artifacts_dir: str | Path | None = None) -> None:
+        self.artifacts_dir = Path(artifacts_dir if artifacts_dir is not None else _ARTIFACTS_DIR)
         self.scorecard: Scorecard | None = None
         self.xgb: XGBoostModel | None = None
         self.explainer: ShapExplainer | None = None

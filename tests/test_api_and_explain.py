@@ -14,6 +14,7 @@ from sklearn.model_selection import train_test_split
 
 from src.api import app as app_module
 from src.api import auth
+from src.api import predict as predict_module
 from src.api.predict import InferenceEngine
 from src.data.cleaning import CleaningTransformer, clean
 from src.data.features import add_domain_features, apply_woe_maps, build_woe_maps
@@ -263,115 +264,157 @@ def test_mlflow_tracking_logger() -> None:
             assert exp is not None
 
 
+def _build_temp_api_artifacts(art_dir: Path) -> None:
+    """Create minimal self-contained scorecard + drift artifacts for API tests."""
+    df = load_application_train()
+    X_raw, y, _ = split_xy(df)
+    assert y is not None
+    X_clean = add_domain_features(clean(X_raw))
+    num_cols = X_clean.select_dtypes(include="number").columns.tolist()
+    cat_cols = [c for c in X_clean.columns if c not in num_cols]
+    maps = build_woe_maps(
+        X_clean, y, num_cols, cat_cols, maps_path=art_dir / "woe_maps.json"
+    )
+    X_woe = apply_woe_maps(X_clean, maps)
+    sc = Scorecard().fit(X_woe, y, maps)
+    sc.save(art_dir / "scorecard")
+    ref_scores = sc.predict_proba(X_woe)
+    DriftMonitor(
+        reference_data=X_clean[sc.features],
+        features=sc.features,
+        reference_scores=ref_scores,
+    ).save(art_dir / "drift_reference.json")
+    (art_dir / "champion.json").write_text(
+        json.dumps(
+            {
+                "champion": "scorecard",
+                "version": "1.0.0",
+                "metrics": {"auc": 0.6, "ks": 0.25, "gini": 0.2, "brier": 0.24},
+                "xgb_auc": 0.61,
+                "xgb_ks": 0.28,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def test_fastapi_endpoints_auth_budgets_and_drift() -> None:
     """End-to-end FastAPI TestClient coverage of all routes, auth, 413, and 429."""
     _reset_limiters()
     app_module._engine = None
     app_module._drift_monitor = None
 
-    with mock.patch.dict(os.environ, {}, clear=False):
-        os.environ.pop("API_KEYS", None)
-        with TestClient(app_module.app) as client:
-            assert client.get("/health").status_code == 200
-            assert client.get("/ready").status_code == 200
-
-            root_res = client.get("/")
-            assert root_res.status_code == 200
-            assert root_res.json()["auth_mode"] == "local-open"
-            assert "/drift/check" in root_res.json()["endpoints"]
-
-            info_res = client.get("/model-info")
-            assert info_res.status_code == 200
-            assert info_res.json()["model_type"] in ("scorecard", "xgboost")
-
-            pred_res = client.post(
-                "/predict",
-                json={
-                    "SK_ID_CURR": 100002,
-                    "EXT_SOURCE_1": 0.53,
-                    "OCCUPATION_TYPE": "Managers",
-                    "NAME_INCOME_TYPE": "Working",
-                    "CNT_CHILDREN": 1,
-                    "CNT_FAM_MEMBERS": 3,
-                },
-            )
-            assert pred_res.status_code == 200
-            body = pred_res.json()
-            assert 0.0 <= body["default_probability"] <= 1.0
-            assert body["data_quality"]["fields_provided"] == 5
-
-            # Negative income triggers 422 validation error
-            assert client.post("/predict", json={"AMT_INCOME_TOTAL": -5}).status_code == 422
-
-            # Batch predict
-            batch_res = client.post(
-                "/predict/batch",
-                json=[{"SK_ID_CURR": 1, "EXT_SOURCE_1": 0.2}, {"SK_ID_CURR": 2}],
-            )
-            assert batch_res.status_code == 200
-            assert len(batch_res.json()["predictions"]) == 2
-
-            # Oversized batch count -> 413
-            too_many = [{"SK_ID_CURR": i} for i in range(app_module.MAX_BATCH_SIZE + 1)]
-            assert client.post("/predict/batch", json=too_many).status_code == 413
-
-            # Oversized single POST body -> 413 (enforced in middleware before parsing)
-            huge = {"SK_ID_CURR": 1, "OCCUPATION_TYPE": "x" * (app_module.MAX_REQUEST_BODY_BYTES + 100)}
-            assert client.post("/predict", json=huge).status_code == 413
-
-            # Drift endpoints
-            assert client.get("/drift").status_code == 200
-            assert client.post("/drift/check", json=[]).status_code == 400
-            drift_res = client.post(
-                "/drift/check",
-                json=[
-                    {"EXT_SOURCE_1": 0.5, "OCCUPATION_TYPE": "Managers"},
-                    {"EXT_SOURCE_1": 0.6, "OCCUPATION_TYPE": "Drivers"},
-                ],
-            )
-            assert drift_res.status_code == 200
-            assert drift_res.json()["overall_status"] in ("stable", "warning", "alert")
-
-        # API key auth + rate limit enforcement
-        _reset_limiters()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        art_dir = Path(tmpdir)
+        _build_temp_api_artifacts(art_dir)
         with (
-            mock.patch.dict(os.environ, {"API_KEYS": "secret-123"}, clear=False),
-            TestClient(app_module.app) as client,
+            mock.patch.object(app_module, "PROCESSED_DIR", art_dir),
+            mock.patch.object(predict_module, "_ARTIFACTS_DIR", art_dir),
+            mock.patch.dict(os.environ, {}, clear=False),
         ):
-            assert client.post("/predict", json={"SK_ID_CURR": 1}).status_code == 401
-            assert (
-                client.post(
-                    "/predict",
-                    headers={"X-API-Key": "wrong"},
-                    json={"SK_ID_CURR": 1},
-                ).status_code
-                == 401
-            )
-            ok = client.post(
-                "/predict",
-                headers={"X-API-Key": "secret-123"},
-                json={"SK_ID_CURR": 1, "EXT_SOURCE_1": 0.5},
-            )
-            assert ok.status_code == 200
+            os.environ.pop("API_KEYS", None)
+            with TestClient(app_module.app) as client:
+                assert client.get("/health").status_code == 200
+                assert client.get("/ready").status_code == 200
 
-            # Exhaust request budget via patched limiter
-            tight = auth.MemoryRateLimiter(limit=1, window_seconds=60.0)
-            with mock.patch.object(auth, "request_limiter", tight):
+                root_res = client.get("/")
+                assert root_res.status_code == 200
+                assert root_res.json()["auth_mode"] == "local-open"
+                assert "/drift/check" in root_res.json()["endpoints"]
+
+                info_res = client.get("/model-info")
+                assert info_res.status_code == 200
+                assert info_res.json()["model_type"] == "scorecard"
+
+                pred_res = client.post(
+                    "/predict",
+                    json={
+                        "SK_ID_CURR": 100002,
+                        "EXT_SOURCE_1": 0.53,
+                        "OCCUPATION_TYPE": "Managers",
+                        "NAME_INCOME_TYPE": "Working",
+                        "CNT_CHILDREN": 1,
+                        "CNT_FAM_MEMBERS": 3,
+                    },
+                )
+                assert pred_res.status_code == 200
+                body = pred_res.json()
+                assert 0.0 <= body["default_probability"] <= 1.0
+                assert body["data_quality"]["fields_provided"] == 5
+
+                # Negative income triggers 422 validation error
+                assert client.post("/predict", json={"AMT_INCOME_TOTAL": -5}).status_code == 422
+
+                # Batch predict
+                batch_res = client.post(
+                    "/predict/batch",
+                    json=[{"SK_ID_CURR": 1, "EXT_SOURCE_1": 0.2}, {"SK_ID_CURR": 2}],
+                )
+                assert batch_res.status_code == 200
+                assert len(batch_res.json()["predictions"]) == 2
+
+                # Oversized batch count -> 413
+                too_many = [{"SK_ID_CURR": i} for i in range(app_module.MAX_BATCH_SIZE + 1)]
+                assert client.post("/predict/batch", json=too_many).status_code == 413
+
+                # Oversized single POST body -> 413 (enforced in middleware before parsing)
+                huge = {
+                    "SK_ID_CURR": 1,
+                    "OCCUPATION_TYPE": "x" * (app_module.MAX_REQUEST_BODY_BYTES + 100),
+                }
+                assert client.post("/predict", json=huge).status_code == 413
+
+                # Drift endpoints
+                assert client.get("/drift").status_code == 200
+                assert client.post("/drift/check", json=[]).status_code == 400
+                drift_res = client.post(
+                    "/drift/check",
+                    json=[
+                        {"EXT_SOURCE_1": 0.5, "OCCUPATION_TYPE": "Managers"},
+                        {"EXT_SOURCE_1": 0.6, "OCCUPATION_TYPE": "Drivers"},
+                    ],
+                )
+                assert drift_res.status_code == 200
+                assert drift_res.json()["overall_status"] in ("stable", "warning", "alert")
+
+            # API key auth + rate limit enforcement
+            _reset_limiters()
+            with (
+                mock.patch.dict(os.environ, {"API_KEYS": "secret-123"}, clear=False),
+                TestClient(app_module.app) as client,
+            ):
+                assert client.post("/predict", json={"SK_ID_CURR": 1}).status_code == 401
                 assert (
                     client.post(
                         "/predict",
-                        headers={"X-API-Key": "secret-123"},
+                        headers={"X-API-Key": "wrong"},
                         json={"SK_ID_CURR": 1},
                     ).status_code
-                    == 200
+                    == 401
                 )
-                limited = client.post(
+                ok = client.post(
                     "/predict",
                     headers={"X-API-Key": "secret-123"},
-                    json={"SK_ID_CURR": 1},
+                    json={"SK_ID_CURR": 1, "EXT_SOURCE_1": 0.5},
                 )
-                assert limited.status_code == 429
-                assert "Retry-After" in limited.headers
+                assert ok.status_code == 200
+
+                # Exhaust request budget via patched limiter
+                tight = auth.MemoryRateLimiter(limit=1, window_seconds=60.0)
+                with mock.patch.object(auth, "request_limiter", tight):
+                    assert (
+                        client.post(
+                            "/predict",
+                            headers={"X-API-Key": "secret-123"},
+                            json={"SK_ID_CURR": 1},
+                        ).status_code
+                        == 200
+                    )
+                    limited = client.post(
+                        "/predict",
+                        headers={"X-API-Key": "secret-123"},
+                        json={"SK_ID_CURR": 1},
+                    )
+                    assert limited.status_code == 429
+                    assert "Retry-After" in limited.headers
     _reset_limiters()
-    # Keep unused clean import satisfied? Actually verify clean() runs for backwards compatibility.
-    assert callable(clean)
