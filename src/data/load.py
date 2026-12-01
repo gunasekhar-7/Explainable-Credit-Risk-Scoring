@@ -57,7 +57,7 @@ def load_application_train(path: str | Path | None = None) -> pd.DataFrame:
     if downloaded is not None:
         return pd.read_csv(downloaded)
 
-    raise FileNotFoundError(  # noqa: TRY003
+    raise FileNotFoundError(
         "No application data found. Provide a CSV path, place "
         "application_train.csv under data/raw/, or use data/synthetic_sample.csv."
     )

@@ -2,7 +2,7 @@
 
 ## Primary dataset: Home Credit Default Risk (Kaggle)
 
-The repository commits only a small `data/synthetic_sample.csv` (~200 rows) that mirrors the Home Credit schema so the pipeline runs end-to-end without a Kaggle download. Raw Home Credit data is NOT committed (see `.gitignore`: `data/raw/`).
+The repository commits only a small `data/synthetic_sample.csv` (600 rows) that mirrors the Home Credit schema so the pipeline runs end-to-end without a Kaggle download. Raw Home Credit data is NOT committed (see `.gitignore`: `data/raw/`).
 
 ### Option A — Kaggle API (recommended)
 

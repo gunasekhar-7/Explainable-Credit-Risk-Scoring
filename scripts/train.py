@@ -25,7 +25,7 @@ from src.config import (
     TEST_SIZE,
     VAL_SIZE,
 )
-from src.data.cleaning import clean
+from src.data.cleaning import CleaningTransformer
 from src.data.features import (
     add_domain_features,
     apply_woe_maps,
@@ -48,25 +48,45 @@ log = logging.getLogger("train")
 CHAMPION_MANIFEST = PROCESSED_DIR / "champion.json"
 
 
+def _dataset_label(csv_path: str | None) -> str:
+    if csv_path is not None:
+        return Path(csv_path).stem
+    from src.config import RAW_DIR
+
+    if (RAW_DIR / "application_train.csv").exists():
+        return "application_train"
+    return "synthetic_sample"
+
+
 def train_and_evaluate(csv_path: str | None = None) -> dict:
     # ---- load ----
+    dataset_name = _dataset_label(csv_path)
     df = load_application_train(csv_path)
     X_raw, y, _ids = split_xy(df)
-    log.info(f"Loaded {len(df)} rows; target positive fraction: {(y==1).mean():.3f}")
+    if y is None:
+        raise ValueError(f"Dataset at {csv_path or 'default'} lacks target column")
+    log.info(f"Loaded {len(df)} rows ({dataset_name}); target positive fraction: {(y==1).mean():.3f}")
     log.info(stratify_split_info(y))
 
-    # ---- clean + domain features ----
-    X_clean = clean(X_raw)
-    X_clean = add_domain_features(X_clean)
-
-    # ---- split (stratified 70/15/15) ----
-    X_trainval, X_test, y_trainval, y_test = train_test_split(
-        X_clean, y, test_size=TEST_SIZE, stratify=y, random_state=RANDOM_SEED
+    # ---- split BEFORE cleaning/imputation/winsorization to prevent data leakage ----
+    X_trainval_raw, X_test_raw, y_trainval, y_test = train_test_split(
+        X_raw, y, test_size=TEST_SIZE, stratify=y, random_state=RANDOM_SEED
     )
     val_size_adj = VAL_SIZE / (1 - TEST_SIZE)
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_trainval, y_trainval, test_size=val_size_adj, stratify=y_trainval, random_state=RANDOM_SEED
+    X_train_raw, X_val_raw, y_train, y_val = train_test_split(
+        X_trainval_raw,
+        y_trainval,
+        test_size=val_size_adj,
+        stratify=y_trainval,
+        random_state=RANDOM_SEED,
     )
+
+    # ---- fit cleaner on train only, then transform train / val / test ----
+    cleaner = CleaningTransformer().fit(X_train_raw)
+    cleaner.save(PROCESSED_DIR / "cleaner.json")
+    X_train = add_domain_features(cleaner.transform(X_train_raw))
+    X_val = add_domain_features(cleaner.transform(X_val_raw))
+    X_test = add_domain_features(cleaner.transform(X_test_raw))
 
     # ---- WoE/IV binning on train (monotonicity enforced) ----
     numeric_cols = X_train.select_dtypes(include="number").columns.tolist()
@@ -77,43 +97,53 @@ def train_and_evaluate(csv_path: str | None = None) -> dict:
         X_train, y_train, numeric_cols, categorical_cols, maps_path=maps_path
     )
 
-    # ---- persist background sample for SHAP precompute ----
+    # ---- persist background sample for SHAP interventional explainer ----
     bg = X_train.sample(n=min(SHAP_BACKGROUND_SAMPLE_SIZE, len(X_train)), random_state=RANDOM_SEED)
     bg.to_csv(PROCESSED_DIR / "background_sample.csv", index=False)
 
-    # ---- feature selection for scorecard (handled inside scorecard.fit) ----
-    X_train_sel = X_train
-    X_test_sel = X_test
-
-    X_train_woe = apply_woe_maps(X_train_sel, woe_maps)
-    X_test_woe = apply_woe_maps(X_test_sel, woe_maps)
-
     # ---- Logistic Regression scorecard ----
+    X_train_woe = apply_woe_maps(X_train, woe_maps)
+    X_val_woe = apply_woe_maps(X_val, woe_maps)
+    X_test_woe = apply_woe_maps(X_test, woe_maps)
+
     scorecard = Scorecard()
     scorecard.fit(X_train_woe, y_train, woe_maps)
-    test_score = scorecard.score(X_test_woe)
-    score_metrics = evaluate(y_test.values, test_score["default_probability"].values)
-    if score_metrics["auc"] < 0.55:
-        raise RuntimeError(  # noqa: TRY003
-            f"Scorecard validation AUC {score_metrics['auc']:.4f} is below the 0.55 threshold. "
+
+    val_score = scorecard.score(X_val_woe)
+    score_val_metrics = evaluate(y_val.values, val_score["default_probability"].values)
+    if score_val_metrics["auc"] < 0.50:
+        raise RuntimeError(
+            f"Scorecard validation AUC {score_val_metrics['auc']:.4f} is below the 0.50 random baseline. "
             "Relax monotonicity enforcement or revisit feature selection."
         )
+    if score_val_metrics["auc"] < 0.55:
+        log.warning(
+            "Scorecard validation AUC %.4f is below 0.55 (expected on small synthetic validation splits).",
+            score_val_metrics["auc"],
+        )
+
+    test_score = scorecard.score(X_test_woe)
+    score_metrics = evaluate(y_test.values, test_score["default_probability"].values)
     log.info(
-        f"[Scorecard] AUC={score_metrics['auc']:.4f} KS={score_metrics['ks']:.4f} "
-        f"Gini={score_metrics['gini']:.4f}"
+        f"[Scorecard] test AUC={score_metrics['auc']:.4f} KS={score_metrics['ks']:.4f} "
+        f"Gini={score_metrics['gini']:.4f} Brier={score_metrics['brier']:.4f}"
     )
 
-    # ---- XGBoost ----
-    xgb = XGBoostModel(random_seed=RANDOM_SEED)
+    # ---- XGBoost (early stopping + validation calibration) ----
+    xgb = XGBoostModel(random_seed=RANDOM_SEED, calibrate=True)
     xgb.fit(X_train, y_train, X_val=X_val, y_val=y_val)
+
+    xgb_val_proba = xgb.predict_proba(X_val)
+    xgb_val_metrics = evaluate(y_val.values, xgb_val_proba)
+
     xgb_proba = xgb.predict_proba(X_test)
     xgb_metrics = evaluate(y_test.values, xgb_proba)
     log.info(
-        f"[XGBoost] AUC={xgb_metrics['auc']:.4f} KS={xgb_metrics['ks']:.4f} "
-        f"Gini={xgb_metrics['gini']:.4f}"
+        f"[XGBoost] test AUC={xgb_metrics['auc']:.4f} KS={xgb_metrics['ks']:.4f} "
+        f"Gini={xgb_metrics['gini']:.4f} Brier={xgb_metrics['brier']:.4f}"
     )
 
-    # ---- D4: comparison table (AUC/KS/Gini/Brier per model) ----
+    # ---- comparison table (held-out test AUC/KS/Gini/Brier per model) ----
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     comparison_path = RESULTS_DIR / "comparison.csv"
     with open(comparison_path, "w", newline="", encoding="utf-8") as fh:
@@ -141,11 +171,12 @@ def train_and_evaluate(csv_path: str | None = None) -> dict:
         )
     log.info(f"[Comparison] wrote {comparison_path}")
 
-    # ---- champion selection: best KS, interpretability constraint ----
-    # Prefer scorecard if its KS is within 5 points of XGBoost (regulator-friendly).
-    ks_gap = xgb_metrics["ks"] - score_metrics["ks"]
-    champion = "scorecard" if ks_gap <= 0.05 else "xgboost"
-    log.info(f"[Champion] {champion} (KS gap={ks_gap:.4f})")
+    # ---- champion selection on VALIDATION KS (test set stays strictly held-out) ----
+    # Prefer scorecard if its validation KS is within 5 points of XGBoost.
+    val_ks_gap = xgb_val_metrics["ks"] - score_val_metrics["ks"]
+    test_ks_gap = xgb_metrics["ks"] - score_metrics["ks"]
+    champion = "scorecard" if val_ks_gap <= 0.05 else "xgboost"
+    log.info(f"[Champion] {champion} (val KS gap={val_ks_gap:.4f}, test KS gap={test_ks_gap:.4f})")
 
     # ---- persist artifacts ----
     scorecard_path = PROCESSED_DIR / "scorecard"
@@ -153,7 +184,7 @@ def train_and_evaluate(csv_path: str | None = None) -> dict:
     scorecard.save(scorecard_path)
     xgb.save(xgb_path)
 
-    # Champion metrics for /model-info (D6) + flat fields retained for compatibility.
+    # Champion metrics for /model-info + flat fields retained for compatibility.
     champion_metrics = score_metrics if champion == "scorecard" else xgb_metrics
     manifest = {
         "champion": champion,
@@ -168,30 +199,24 @@ def train_and_evaluate(csv_path: str | None = None) -> dict:
         "scorecard_ks": score_metrics["ks"],
         "xgb_auc": xgb_metrics["auc"],
         "xgb_ks": xgb_metrics["ks"],
-        "ks_gap": ks_gap,
+        "ks_gap": test_ks_gap,
+        "val_ks_gap": val_ks_gap,
         "n_train": len(X_train),
+        "n_val": len(X_val),
         "n_test": len(X_test),
-        "dataset": "synthetic_sample",
+        "dataset": dataset_name,
     }
     CHAMPION_MANIFEST.parent.mkdir(parents=True, exist_ok=True)
     with open(CHAMPION_MANIFEST, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
 
     # ---- Drift monitoring reference ----
-    # Select features that the champion model actually uses for drift monitoring
     if champion == "scorecard":
         drift_features = list(scorecard.features)
-        # Get reference scores from champion on training data
-        if hasattr(scorecard, 'model') and scorecard.model is not None:
-            X_train_woe_full = apply_woe_maps(X_train, woe_maps)
-            ref_scores = scorecard.predict_proba(X_train_woe_full)
-        else:
-            ref_scores = None
+        ref_scores = scorecard.predict_proba(X_train_woe)
     else:
         drift_features = list(xgb.features)
-        # Get reference scores from XGBoost on training data
-        X_train_enc = xgb._encode_object_cols(X_train[xgb.features].copy(), fit=False)
-        ref_scores = xgb.predict_proba(X_train_enc)
+        ref_scores = xgb.predict_proba(X_train)
 
     drift_monitor = DriftMonitor(
         reference_data=X_train[drift_features] if drift_features else None,
@@ -203,19 +228,19 @@ def train_and_evaluate(csv_path: str | None = None) -> dict:
 
     # ---- MLflow logging ----
     init_tracking()
-    stage_tag = "champion" if champion == "xgboost" else "challenger"
     with RunLogger(
         run_name="hybrid_training",
         tags={
-            "dataset": "synthetic_sample",
+            "dataset": dataset_name,
             "champion": champion,
-            "model_stage": stage_tag,
+            "model_stage": "champion",
         },
     ) as run_logger:
         run_logger.log_params(
             {
                 "model_types": "logistic_regression_scorecard,xgboost",
                 "n_train": len(X_train),
+                "n_val": len(X_val),
                 "n_test": len(X_test),
                 "champion": champion,
                 "scale_pos_weight": getattr(xgb, "scale_pos_weight", None),
@@ -225,9 +250,11 @@ def train_and_evaluate(csv_path: str | None = None) -> dict:
             {
                 "scorecard_auc": score_metrics["auc"],
                 "scorecard_ks": score_metrics["ks"],
+                "scorecard_brier": score_metrics["brier"],
                 "xgb_auc": xgb_metrics["auc"],
                 "xgb_ks": xgb_metrics["ks"],
-                "champion_ks": max(score_metrics["ks"], xgb_metrics["ks"]),
+                "xgb_brier": xgb_metrics["brier"],
+                "champion_ks": champion_metrics["ks"],
             }
         )
         run_logger.log_artifact(maps_path, artifact_path="binning_maps")

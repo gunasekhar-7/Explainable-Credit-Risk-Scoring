@@ -196,7 +196,8 @@ class RedisRateLimiter(BaseRateLimiter):
         else:
             if result == -1:
                 ttl = client.ttl(key)
-                return max(0.0, float(ttl if ttl > 0 else self.window_seconds))
+                ttl_s = float(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else self.window_seconds
+                return max(0.0, ttl_s)
             return None
 
     def reset(self) -> None:

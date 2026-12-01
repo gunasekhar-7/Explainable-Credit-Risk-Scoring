@@ -9,6 +9,7 @@ import pandas as pd
 
 from src.api.schema import CreditApplication
 from src.config import PROCESSED_DIR
+from src.data.cleaning import CleaningTransformer
 from src.data.features import add_domain_features, apply_woe_maps_with_labels
 from src.models.scorecard import CONTRIBUTOR_EPS, Scorecard, risk_band_from_probability
 from src.models.xgboost import XGBoostModel
@@ -62,6 +63,7 @@ class InferenceEngine:
         self.scorecard: Scorecard | None = None
         self.xgb: XGBoostModel | None = None
         self.explainer: ShapExplainer | None = None
+        self.cleaner: CleaningTransformer | None = None
         self.woe_maps: dict = {}
         self.xgb_features: list[str] = []
         self.champion: str = "xgboost"
@@ -80,11 +82,13 @@ class InferenceEngine:
         scorecard_path = self.artifacts_dir / "scorecard"
         xgb_path = self.artifacts_dir / "xgboost"
         maps_path = self.artifacts_dir / "woe_maps.json"
+        cleaner_path = self.artifacts_dir / "cleaner.json"
         background_path = self.artifacts_dir / "background_sample.csv"
 
-        # P3: lazy-load only the champion model at startup.
-        # When champion is scorecard, skip SHAP explainer construction entirely.
-        # When champion is xgboost, skip scorecard loading.
+        if cleaner_path.exists():
+            self.cleaner = CleaningTransformer.load(cleaner_path)
+
+        # Lazy-load only the champion model at startup.
         if self.champion == "scorecard" and scorecard_path.exists():
             self.scorecard = Scorecard.load(scorecard_path)
         elif self.champion == "xgboost" and xgb_path.exists():
@@ -98,29 +102,22 @@ class InferenceEngine:
             if background_path.exists():
                 self.background = pd.read_csv(background_path)
                 X_bg = (
-                    self.background[self.xgb_features].copy()
+                    self.background.reindex(columns=self.xgb_features).copy()
                     if self.xgb_features
                     else self.background.copy()
                 )
-                for col, mapping in self.xgb._encoders.items():
-                    if col in X_bg.columns:
-                        X_bg[col] = X_bg[col].astype(str).map(mapping).fillna(-1)
-                X_bg = X_bg.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+                X_bg = self.xgb._encode_object_cols(X_bg, fit=False)
+                X_bg = X_bg.apply(pd.to_numeric, errors="coerce")
                 self.explainer.set_background(X_bg)
 
         if maps_path.exists():
             with open(maps_path, encoding="utf-8") as fh:
                 self.woe_maps = json.load(fh)
 
-        # P2: fail fast when no model artifacts are present rather than
-        # silently defaulting to probability 0.0.
         if self.scorecard is None and self.xgb is None:
-            raise RuntimeError("No model artifacts loaded; run scripts/train.py first")  # noqa: TRY003
-        # A scorecard without its binning maps cannot score anyone. Without this
-        # guard predict_one() would skip the scorecard branch and report a
-        # 0.0 default probability -- i.e. approve every applicant at zero risk.
+            raise RuntimeError("No model artifacts loaded; run scripts/train.py first")
         if self.scorecard is not None and not self.woe_maps:
-            raise RuntimeError(  # noqa: TRY003
+            raise RuntimeError(
                 f"Scorecard champion requires {maps_path.name}; refusing to serve "
                 "predictions without binning maps"
             )
@@ -191,7 +188,8 @@ class InferenceEngine:
         # Training derives ratio features before binning, so serving must too:
         # otherwise a selected ratio (CHILDREN_RATIO) is always missing here and
         # silently contributes neutral WoE no matter what the caller supplies.
-        X = add_domain_features(pd.DataFrame(applicants))
+        raw_df = pd.DataFrame(applicants)
+        X = add_domain_features(raw_df)
 
         # ---- Scorecard path (WoE features) ----
         scorecard_probas: list[float] | None = None
@@ -207,19 +205,27 @@ class InferenceEngine:
             scorecard_bands = scored["risk_band"].tolist()
             scorecard_contributors = scored["top_contributors"].tolist()
 
-        # ---- XGBoost path (raw features) for SHAP explanation ----
+        # ---- XGBoost path (cleaned + domain features) for SHAP explanation ----
         xgb_probas: list[float] | None = None
         shap_contributors: list[list[dict]] | None = None
 
         if self.xgb is not None and self.explainer is not None:
-            if self.xgb_features:
-                X_model = X.reindex(columns=self.xgb_features)
-                for col, mapping in self.xgb._encoders.items():
-                    if col in X_model.columns:
-                        X_model[col] = X_model[col].astype(str).map(mapping).fillna(-1)
-                X_model = X_model.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+            if self.cleaner is not None:
+                X_xgb_in = add_domain_features(
+                    self.cleaner.transform(raw_df, impute_all_numeric=True)
+                )
             else:
-                X_model = X.copy()
+                X_xgb_in = X
+
+            if self.xgb_features:
+                X_model = X_xgb_in.reindex(columns=self.xgb_features).copy()
+                X_model = self.xgb._encode_object_cols(X_model, fit=False)
+                X_model = X_model.apply(pd.to_numeric, errors="coerce")
+                if self.cleaner is None:
+                    X_model = X_model.fillna(0.0)
+            else:
+                X_model = X_xgb_in.copy()
+
             xgb_probas = [float(p) for p in self.xgb.predict_proba(X_model)]
             shap_contributors = [
                 self._annotate_labels(
@@ -246,14 +252,11 @@ class InferenceEngine:
                 default_probability = xgb_probas[i]
                 top_contributors = shap_contributors[i] if shap_contributors else []
             else:
-                # Never invent a probability: a missing 0.0 reads as "no risk".
-                raise RuntimeError(  # noqa: TRY003
+                raise RuntimeError(
                     "No champion model produced a score for this applicant"
                 )
 
-            # The scorecard bands on points; a champion without points (XGBoost) is
-            # banded on the same scale via its probability, so risk_band is never null.
-            if scorecard_bands is not None:
+            if self.champion == "scorecard" and scorecard_bands is not None:
                 risk_band = scorecard_bands[i]
             else:
                 thresholds = self.scorecard.risk_band_thresholds if self.scorecard else None
@@ -265,7 +268,11 @@ class InferenceEngine:
                     "champion": self.champion,
                     "model_version": self.model_version,
                     "default_probability": default_probability,
-                    "scorecard_points": scorecard_points[i] if scorecard_points else None,
+                    "scorecard_points": (
+                        scorecard_points[i]
+                        if self.champion == "scorecard" and scorecard_points is not None
+                        else None
+                    ),
                     "risk_band": risk_band,
                     "top_contributors": top_contributors[:5],
                     "data_quality": _data_quality(applicant),

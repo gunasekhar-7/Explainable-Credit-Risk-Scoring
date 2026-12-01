@@ -74,14 +74,14 @@ class CreditApplication(BaseModel):
     @classmethod
     def _non_negative(cls, v: float | None) -> float | None:
         if v is not None and v < 0:
-            raise ValueError("must be non-negative")  # noqa: TRY003
+            raise ValueError("must be non-negative")
         return v
 
     @field_validator("FLAG_OWN_CAR", "FLAG_OWN_REALTY")
     @classmethod
     def _binary_flag(cls, v: int | None) -> int | None:
         if v is not None and v not in (0, 1):
-            raise ValueError("must be 0 or 1")  # noqa: TRY003
+            raise ValueError("must be 0 or 1")
         return v
 
 

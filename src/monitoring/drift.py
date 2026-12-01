@@ -3,21 +3,41 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from src.config import PROCESSED_DIR
+from src.config import (
+    DRIFT_KS_STABLE,
+    DRIFT_KS_WARN,
+    DRIFT_PSI_STABLE,
+    DRIFT_PSI_WARN,
+    PROCESSED_DIR,
+    RANDOM_SEED,
+)
 
 logger = logging.getLogger(__name__)
 
-# Default thresholds (industry standard)
-PSI_STABLE = 0.10
-PSI_WARN = 0.25
-KS_STABLE = 0.10
-KS_WARN = 0.20
+# Exported aliases referencing centralized thresholds in src/config.py
+PSI_STABLE = DRIFT_PSI_STABLE
+PSI_WARN = DRIFT_PSI_WARN
+KS_STABLE = DRIFT_KS_STABLE
+KS_WARN = DRIFT_KS_WARN
+
+MAX_REFERENCE_SAMPLES = 1000
+
+
+def categorical_psi(expected: pd.Series, actual: pd.Series) -> float:
+    """Population Stability Index for categorical distributions."""
+    exp_counts = expected.fillna("MISSING").astype(str).value_counts(normalize=True)
+    act_counts = actual.fillna("MISSING").astype(str).value_counts(normalize=True)
+    all_cats = exp_counts.index.union(act_counts.index)
+    exp_pct = exp_counts.reindex(all_cats, fill_value=0.0).clip(lower=1e-6)
+    act_pct = act_counts.reindex(all_cats, fill_value=0.0).clip(lower=1e-6)
+    return float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
 
 
 def psi(expected: np.ndarray, actual: np.ndarray, bins: int = 10) -> float:
@@ -33,12 +53,12 @@ def psi(expected: np.ndarray, actual: np.ndarray, bins: int = 10) -> float:
     """
     # Quantile-based binning on expected to get equal-count bins
     _, bin_edges = pd.qcut(expected, q=bins, retbins=True, duplicates="drop")
-    bin_edges = np.asarray(bin_edges, dtype=float)
-    bin_edges[0] = -np.inf
-    bin_edges[-1] = np.inf
+    edge_list = np.asarray(bin_edges, dtype=float).tolist()
+    edge_list[0] = -np.inf
+    edge_list[-1] = np.inf
 
-    expected_binned = pd.cut(expected, bins=bin_edges, include_lowest=True, duplicates="drop")
-    actual_binned = pd.cut(actual, bins=bin_edges, include_lowest=True, duplicates="drop")
+    expected_binned = pd.cut(pd.Series(expected), bins=edge_list, include_lowest=True, duplicates="drop")
+    actual_binned = pd.cut(pd.Series(actual), bins=edge_list, include_lowest=True, duplicates="drop")
 
     expected_counts = expected_binned.value_counts().sort_index()
     actual_counts = actual_binned.value_counts().sort_index()
@@ -82,26 +102,39 @@ def compute_feature_drift(
     current: pd.DataFrame,
     features: list[str] | None = None,
     psi_bins: int = 10,
-) -> dict[str, dict[str, float]]:
-    """
-    Compute PSI and KS drift for each feature.
+) -> dict[str, dict[str, Any]]:
+    """Compute PSI and KS drift for each numeric or categorical feature.
 
-    Returns dict: {feature: {"psi": float, "ks": float, "status": "stable|warning|alert"}}
+    Returns dict: {feature: {"psi": float, "ks": float | None, "status": "stable|warning|alert"}}
     """
     if features is None:
         features = [c for c in reference.columns if c in current.columns]
 
-    results: dict[str, dict[str, float]] = {}
+    results: dict[str, dict[str, Any]] = {}
     for feat in features:
         if feat not in reference.columns or feat not in current.columns:
             continue
-        ref_vals = pd.to_numeric(reference[feat], errors="coerce").dropna().values
-        cur_vals = pd.to_numeric(current[feat], errors="coerce").dropna().values
-        if len(ref_vals) == 0 or len(cur_vals) == 0:
-            continue
 
-        psi_val = psi(ref_vals, cur_vals, bins=psi_bins)
-        ks_val = ks_drift(ref_vals, cur_vals)
+        if pd.api.types.is_numeric_dtype(reference[feat]):
+            ref_vals = pd.to_numeric(reference[feat], errors="coerce").dropna().to_numpy()
+            cur_vals = pd.to_numeric(current[feat], errors="coerce").dropna().to_numpy()
+            if len(ref_vals) == 0 or len(cur_vals) == 0:
+                continue
+            psi_val = psi(ref_vals, cur_vals, bins=psi_bins)
+            ks_val: float = ks_drift(ref_vals, cur_vals)
+        else:
+            ref_ser = reference[feat].dropna()
+            cur_ser = current[feat].dropna()
+            if len(ref_ser) == 0 or len(cur_ser) == 0:
+                continue
+            psi_val = categorical_psi(ref_ser, cur_ser)
+            # Categorical max frequency difference (total variation distance)
+            exp_p = ref_ser.astype(str).value_counts(normalize=True)
+            act_p = cur_ser.astype(str).value_counts(normalize=True)
+            cats = exp_p.index.union(act_p.index)
+            ks_val = float(
+                np.max(np.abs(exp_p.reindex(cats, fill_value=0.0) - act_p.reindex(cats, fill_value=0.0)))
+            )
 
         if psi_val > PSI_WARN or ks_val > KS_WARN:
             status = "alert"
@@ -155,14 +188,16 @@ class DriftMonitor:
         features: list[str] | None = None,
         psi_bins: int = 10,
         reference_scores: np.ndarray | None = None,
+        max_reference_samples: int = MAX_REFERENCE_SAMPLES,
     ) -> None:
         self.features = features or []
         self.psi_bins = psi_bins
+        self.max_reference_samples = max_reference_samples
         self.reference_data = reference_data.copy() if reference_data is not None else None
         self.reference_scores = reference_scores.copy() if reference_scores is not None else None
 
     def save(self, path: str | Path = PROCESSED_DIR / "drift_reference.json") -> None:
-        """Persist reference data and configuration to JSON."""
+        """Persist bounded reference distribution sample and configuration to JSON."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -171,10 +206,17 @@ class DriftMonitor:
             "psi_bins": self.psi_bins,
         }
         if self.reference_data is not None:
-            # Store as list of records (JSON-serializable)
-            payload["reference_data"] = self.reference_data[self.features].to_dict("records")
+            ref_df = self.reference_data[self.features]
+            if len(ref_df) > self.max_reference_samples:
+                ref_df = ref_df.sample(n=self.max_reference_samples, random_state=RANDOM_SEED)
+            payload["reference_data"] = ref_df.to_dict("records")
         if self.reference_scores is not None:
-            payload["reference_scores"] = self.reference_scores.tolist()
+            scores = self.reference_scores
+            if len(scores) > self.max_reference_samples:
+                rng = np.random.default_rng(RANDOM_SEED)
+                idx = rng.choice(len(scores), size=self.max_reference_samples, replace=False)
+                scores = scores[np.sort(idx)]
+            payload["reference_scores"] = scores.tolist()
 
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
@@ -248,7 +290,7 @@ class DriftMonitor:
         self,
         current_data: pd.DataFrame,
         current_scores: np.ndarray | None = None,
-        alert_callback: callable | None = None,
+        alert_callback: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
         """Run check and invoke callback if status is warning or alert."""
         report = self.check(current_data, current_scores)

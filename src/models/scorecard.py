@@ -34,7 +34,7 @@ CONTRIBUTOR_EPS = 1e-9
 
 
 def band_from_points(points: float, thresholds: list[float] | None = None) -> str:
-    """Map scorecard points onto a risk band."""
+    """Map scorecard points onto a risk band (higher points = lower risk)."""
     limits = thresholds if thresholds is not None else RISK_BAND_THRESHOLDS
     if points < limits[0]:
         return "High"
@@ -46,9 +46,15 @@ def band_from_points(points: float, thresholds: list[float] | None = None) -> st
 
 
 def scorecard_scaling() -> tuple[float, float]:
-    """Return ``(offset, factor)`` for points = offset + factor * log-odds."""
+    """Return ``(offset, factor)`` for points = offset - factor * log_odds_default.
+
+    Standard credit scorecard convention: higher points represent *lower*
+    default risk. At reference default odds ``SCORE_REF_ODDS`` (1:10),
+    ``log_odds_default = ln(1/10)`` yields ``SCORE_REF_POINTS`` (600), and
+    halving the default odds adds ``SCORE_PDO`` (20) points.
+    """
     factor = SCORE_PDO / np.log(2.0)
-    offset = SCORE_REF_POINTS - factor * np.log(SCORE_REF_ODDS)
+    offset = SCORE_REF_POINTS + factor * np.log(SCORE_REF_ODDS)
     return float(offset), float(factor)
 
 
@@ -64,7 +70,7 @@ def risk_band_from_probability(
     """
     offset, factor = scorecard_scaling()
     p = float(min(max(probability, 1e-12), 1 - 1e-12))
-    points = offset + factor * np.log(p / (1 - p))
+    points = offset - factor * np.log(p / (1 - p))
     return band_from_points(points, thresholds)
 
 
@@ -91,6 +97,7 @@ class Scorecard:
         woe_maps: dict,
         min_iv: float = IV_USELESS,
         risk_band_thresholds: list[float] | None = None,
+        recalibrate_prior: bool = True,
     ) -> Scorecard:
         # Feature selection: IV threshold + correlation pruning
         iv_features = select_features_by_iv(woe_maps, min_iv=min_iv)
@@ -99,40 +106,50 @@ class Scorecard:
         X_sel, _dropped = drop_correlated(X_sel, threshold=CORR_DROP_THRESHOLD)
         self.features = list(X_sel.columns)
         if not self.features:
-            raise RuntimeError(  # noqa: TRY003
+            raise RuntimeError(
                 "Scorecard fit produced zero features. Relax IV_USELESS "
                 f"({IV_USELESS}) or revisit feature selection / binning."
             )
 
+        l1_ratio = 0.0 if LOGREG_PENALTY == "l2" else 1.0
         self.model = LogisticRegression(
-            penalty=LOGREG_PENALTY,
+            l1_ratio=l1_ratio,
             class_weight=LOGREG_CLASS_WEIGHT,
             solver=LOGREG_SOLVER,
             max_iter=LOGREG_MAX_ITER,
         )
         self.model.fit(X_sel, y)
 
+        # class_weight="balanced" shifts log-odds by ln(n_neg / n_pos) toward
+        # 50/50. Subtracting that shift from the intercept restores calibrated
+        # default probabilities without altering feature weights or ranking.
+        if recalibrate_prior and LOGREG_CLASS_WEIGHT == "balanced":
+            n_pos = float((y == 1).sum())
+            n_neg = float((y == 0).sum())
+            if n_pos > 0 and n_neg > 0:
+                self.model.intercept_ = self.model.intercept_ - np.log(n_neg / n_pos)
+
         self.woe_maps = woe_maps
         self.risk_band_thresholds = (
-            risk_band_thresholds if risk_band_thresholds is not None
-            else RISK_BAND_THRESHOLDS  # type: ignore[assignment]
+            [float(t) for t in risk_band_thresholds]
+            if risk_band_thresholds is not None
+            else [float(t) for t in RISK_BAND_THRESHOLDS]
         )
 
-        # Scorecard scaling: points = offset + factor * log_odds
-        # factor = PDO / ln(2); offset = ref_points - factor * ln(ref_odds)
+        # Scorecard scaling: points = offset - factor * log_odds_default
         self.offset, self.factor = scorecard_scaling()
         return self
 
     # ----------------------------------------------------------------- predict
     def predict_proba(self, X_woe: pd.DataFrame) -> np.ndarray:
         if self.model is None:
-            raise RuntimeError("Scorecard not fitted. Call fit() first.")  # noqa: TRY003
+            raise RuntimeError("Scorecard not fitted. Call fit() first.")
         X_sel = X_woe[self.features]
         return self.model.predict_proba(X_sel)[:, 1]  # type: ignore[no-any-return]
 
     def _log_odds(self, X_woe: pd.DataFrame) -> np.ndarray:
         if self.model is None:
-            raise RuntimeError("Scorecard not fitted. Call fit() first.")  # noqa: TRY003
+            raise RuntimeError("Scorecard not fitted. Call fit() first.")
         X_sel = X_woe[self.features]
         return self.model.decision_function(X_sel)  # type: ignore[no-any-return]
 
@@ -154,7 +171,7 @@ class Scorecard:
         """
         proba = self.predict_proba(X_woe)
         log_odds = self._log_odds(X_woe)
-        points = self.offset + self.factor * log_odds
+        points = self.offset - self.factor * log_odds
         risk_bands = [band_from_points(p, self.risk_band_thresholds) for p in points]
 
         # Vectorized reason codes: coefficient * WoE contribution per feature.
@@ -192,7 +209,7 @@ class Scorecard:
                     break
             contributors.append(top)
 
-        return pd.DataFrame(  # type: ignore[no-any-return]
+        return pd.DataFrame(
             {
                 "default_probability": proba,
                 "scorecard_points": points,

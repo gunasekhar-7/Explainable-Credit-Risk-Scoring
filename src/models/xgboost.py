@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 class XGBoostModel:
-    """XGBClassifier with scale_pos_weight and optional calibration."""
+    """XGBClassifier with scale_pos_weight, early stopping, and optional calibration."""
 
     def __init__(
         self,
@@ -29,6 +29,7 @@ class XGBoostModel:
         colsample_bytree: float = 0.8,
         random_seed: int = 42,
         calibrate: bool = False,
+        early_stopping_rounds: int | None = 50,
     ) -> None:
         self.params = {
             "objective": XGB_OBJECTIVE,
@@ -42,8 +43,11 @@ class XGBoostModel:
             "n_jobs": 1,
         }
         self.calibrate = calibrate
+        self.early_stopping_rounds = early_stopping_rounds
+        from typing import Any
+
         self.model: XGBClassifier | None = None
-        self.calibrator = None
+        self.calibrator: Any = None
         self.features: list[str] = []
         self.scale_pos_weight: float | None = None
         self._encoders: dict[str, dict] = {}
@@ -68,30 +72,34 @@ class XGBoostModel:
         X_enc = self._encode_object_cols(X, fit=True)
         scale_pos_weight = xgb_scale_pos_weight(y)
         self.scale_pos_weight = scale_pos_weight
-        self.model = XGBClassifier(**self.params, scale_pos_weight=scale_pos_weight)
 
-        fit_kwargs = {"verbose": False}
+        model_params = dict(self.params)
+        fit_kwargs: dict = {"verbose": False}
+        X_val_enc: pd.DataFrame | None = None
         if X_val is not None and y_val is not None:
-            X_val_enc = self._encode_object_cols(X_val, fit=False)
-            fit_kwargs["eval_set"] = [(X_val_enc, y_val)]  # type: ignore[assignment]
-            # XGBoost 3.x Python fit() does not expose early_stopping_rounds /
-            # callbacks; validation set is still recorded for monitoring.
+            X_val_enc = self._encode_object_cols(X_val[self.features], fit=False)
+            fit_kwargs["eval_set"] = [(X_val_enc, y_val)]
+            if self.early_stopping_rounds is not None:
+                model_params["early_stopping_rounds"] = self.early_stopping_rounds
 
+        self.model = XGBClassifier(**model_params, scale_pos_weight=scale_pos_weight)
         self.model.fit(X_enc, y, **fit_kwargs)
 
-        if self.calibrate and X_val is not None and y_val is not None:
+        if self.calibrate and X_val_enc is not None and y_val is not None and self.model is not None:
             from sklearn.calibration import CalibratedClassifierCV
+            from sklearn.frozen import FrozenEstimator
 
+            method = "isotonic" if len(y_val) >= 200 else "sigmoid"
             self.calibrator = CalibratedClassifierCV(
-                self.model, method="isotonic", cv="prefit"
+                FrozenEstimator(self.model), method=method
             )
-            self.calibrator.fit(X_val, y_val)  # type: ignore[attr-defined]
+            self.calibrator.fit(X_val_enc, y_val)
 
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         if self.model is None:
-            raise RuntimeError("XGBoost model not fitted. Call fit() first.")  # noqa: TRY003
+            raise RuntimeError("XGBoost model not fitted. Call fit() first.")
         X_sel = X[self.features]
         X_sel = self._encode_object_cols(X_sel, fit=False)
         # Log novel-category rate for observability (unseen categories -> -1).
@@ -105,20 +113,32 @@ class XGBoostModel:
                         novel_frac * 100,
                     )
         if self.calibrator is not None:
-            return self.calibrator.predict_proba(X_sel)[:, 1]
-        return self.model.predict_proba(X_sel)[:, 1]
+            return np.asarray(self.calibrator.predict_proba(X_sel)[:, 1])
+        return np.asarray(self.model.predict_proba(X_sel)[:, 1])
 
     # ----------------------------------------------------------------- persistence
     def save(self, directory: str | Path) -> None:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self.model, directory / "xgboost_model.pkl")
-        write_checksum(directory / "xgboost_model.pkl")
+        model_path = directory / "xgboost_model.pkl"
+        joblib.dump(self.model, model_path)
+        write_checksum(model_path)
+        calibrator_path = directory / "xgboost_calibrator.pkl"
+        if self.calibrator is not None:
+            joblib.dump(self.calibrator, calibrator_path)
+            write_checksum(calibrator_path)
+        elif calibrator_path.exists():
+            calibrator_path.unlink()
+            sidecar = calibrator_path.with_suffix(".pkl.sha256")
+            if sidecar.exists():
+                sidecar.unlink()
         payload = {
             "features": self.features,
             "encoders": self._encoders,
             "params": self.params,
             "calibrate": self.calibrate,
+            "early_stopping_rounds": self.early_stopping_rounds,
+            "has_calibrator": self.calibrator is not None,
             "scale_pos_weight": self.scale_pos_weight,
         }
         with open(directory / "xgboost_meta.json", "w", encoding="utf-8") as fh:
@@ -139,10 +159,15 @@ class XGBoostModel:
             subsample=p.get("subsample", 0.8),
             colsample_bytree=p.get("colsample_bytree", 0.8),
             random_seed=p.get("random_state", 42),
+            calibrate=payload.get("calibrate", False),
+            early_stopping_rounds=payload.get("early_stopping_rounds", 50),
         )
-        obj.calibrate = payload["calibrate"]
         obj.features = payload["features"]
         obj._encoders = payload.get("encoders", {})
         obj.scale_pos_weight = payload.get("scale_pos_weight")
         obj.model = joblib.load(model_path)
+        calibrator_path = directory / "xgboost_calibrator.pkl"
+        if payload.get("has_calibrator") and calibrator_path.exists():
+            assert_artifact_trusted(calibrator_path)
+            obj.calibrator = joblib.load(calibrator_path)
         return obj

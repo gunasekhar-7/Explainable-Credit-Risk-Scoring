@@ -5,7 +5,8 @@ import json
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from src.api.auth import (
     API_KEY_HEADER,
@@ -28,6 +29,7 @@ from src.config import (
     RATE_LIMIT_ROWS_PER_MINUTE,
     RATE_LIMIT_WINDOW_SECONDS,
 )
+from src.monitoring.drift import DriftMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -37,19 +39,22 @@ SERVICE_NAME = "Explainable Credit Risk Scoring"
 # up a worker for minutes, but it still lets one caller monopolise the process.
 MAX_BATCH_SIZE = 500
 
-# Request body size limit: prevent unbounded POST bodies from tying up
-# the event loop or exceeding server defaults. 100 KB is ample for any
-# applicant record (19 fields x ~5KB each) and protects against abuse.
+# Request body size limits enforced in HTTP middleware before JSON parsing:
+# 100 KB for single records, 1 MB for 500-row batch endpoints.
 MAX_REQUEST_BODY_BYTES = 100 * 1024
+MAX_BATCH_BODY_BYTES = 1024 * 1024
 
 _engine: InferenceEngine | None = None
+_drift_monitor: DriftMonitor | None = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Load the inference engine at startup; fail fast if no artifacts exist."""
-    global _engine
+    global _engine, _drift_monitor
     _engine = InferenceEngine().load()
+    drift_path = PROCESSED_DIR / "drift_reference.json"
+    _drift_monitor = DriftMonitor.load(drift_path) if drift_path.exists() else None
     if auth_mode() == AUTH_MODE_OPEN:
         logger.warning(
             "No API_KEYS configured: scoring endpoints are unauthenticated. "
@@ -57,6 +62,7 @@ async def lifespan(_app: FastAPI):
         )
     yield
     _engine = None
+    _drift_monitor = None
 
 
 app = FastAPI(
@@ -84,20 +90,50 @@ def get_engine() -> InferenceEngine:
     return _engine
 
 
-def enforce_body_size(request: Request) -> None:
-    """Validate request body size before processing.
-
-    Raises 413 if the body exceeds MAX_REQUEST_BODY_BYTES.
-    """
-    content_length = request.headers.get("content-length")
-    if content_length is not None:
-        size = int(content_length)
-        if size > MAX_REQUEST_BODY_BYTES:
+def get_drift_monitor() -> DriftMonitor:
+    global _drift_monitor
+    if _drift_monitor is None:
+        drift_path = PROCESSED_DIR / "drift_reference.json"
+        if not drift_path.exists():
             raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"Request body exceeds maximum size of {MAX_REQUEST_BODY_BYTES // 1024} KB",
+                status_code=503,
+                detail="Drift reference not found. Run training pipeline to generate drift_reference.json",
             )
-    return None
+        try:
+            _drift_monitor = DriftMonitor.load(drift_path)
+        except Exception as exc:
+            logger.exception("Failed to load drift monitor")
+            raise HTTPException(status_code=500, detail="drift monitor load failed") from exc
+    return _drift_monitor
+
+
+@app.middleware("http")
+async def limit_request_body_size(request: Request, call_next):
+    """Enforce body size limits before FastAPI parses JSON (handles chunked bodies too)."""
+    if request.method in ("POST", "PUT", "PATCH"):
+        limit = (
+            MAX_BATCH_BODY_BYTES
+            if request.url.path in ("/predict/batch", "/drift/check")
+            else MAX_REQUEST_BODY_BYTES
+        )
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "invalid Content-Length"})
+            if declared > limit:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Request body exceeds maximum size of {limit // 1024} KB"},
+                )
+        body = await request.body()
+        if len(body) > limit:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": f"Request body exceeds maximum size of {limit // 1024} KB"},
+            )
+    return await call_next(request)
 
 
 @app.get(
@@ -124,6 +160,8 @@ def root() -> ServiceInfo:
             "/predict": "POST one applicant (costs 1 row of budget)",
             "/predict/batch": f"POST up to {MAX_BATCH_SIZE} applicants (costs one row each)",
             "/model-info": "GET champion, challenger, metrics, and field influence",
+            "/drift": "GET drift reference status",
+            "/drift/check": f"POST up to {MAX_BATCH_SIZE} applicants to compute PSI/KS drift",
             "/health": "GET liveness (no model dependency, no auth)",
             "/ready": "GET readiness: 503 until the champion is loaded",
             "/docs": "interactive documentation",
@@ -163,11 +201,9 @@ def ready() -> dict:
     ),
 )
 def predict(
-    request: Request,
     application: CreditApplication,
     identity: str = Depends(require_api_key),
 ) -> PredictionResponse:
-    enforce_body_size(request)
     enforce_budget(identity, rows=1)
     try:
         engine = get_engine()
@@ -194,11 +230,9 @@ def predict(
     ),
 )
 def predict_batch(
-    request: Request,
     applications: list[CreditApplication],
     identity: str = Depends(require_api_key),
 ) -> BatchPredictionResponse:
-    enforce_body_size(request)
     if len(applications) > MAX_BATCH_SIZE:
         raise HTTPException(
             status_code=413,
@@ -314,22 +348,7 @@ def drift_report(identity: str = Depends(require_api_key)) -> dict:
         logger.exception("Drift report unavailable")
         raise HTTPException(status_code=503, detail="model unavailable") from exc
 
-    # Check if drift reference exists
-    from src.config import PROCESSED_DIR
-    from src.monitoring.drift import DriftMonitor
-
-    drift_path = PROCESSED_DIR / "drift_reference.json"
-    if not drift_path.exists():
-        raise HTTPException(
-            status_code=503,
-            detail="Drift reference not found. Run training pipeline to generate drift_reference.json",
-        )
-
-    try:
-        monitor = DriftMonitor.load(drift_path)
-    except Exception as exc:
-        logger.exception("Failed to load drift monitor")
-        raise HTTPException(status_code=500, detail="drift monitor load failed") from exc
+    monitor = get_drift_monitor()
 
     return {
         "message": "Drift monitoring endpoint active. Use POST /drift/check with a batch to compute drift.",
@@ -350,11 +369,17 @@ def drift_report(identity: str = Depends(require_api_key)) -> dict:
     ),
 )
 def drift_check(
-    request: Request,
     applications: list[CreditApplication],
     identity: str = Depends(require_api_key),
 ) -> dict:
-    enforce_budget(identity, rows=0)
+    if len(applications) > MAX_BATCH_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail=f"batch size {len(applications)} exceeds maximum of {MAX_BATCH_SIZE}",
+        )
+    if not applications:
+        raise HTTPException(status_code=400, detail="Empty batch provided")
+    enforce_budget(identity, rows=len(applications))
     try:
         engine = get_engine()
     except RuntimeError as exc:
@@ -364,27 +389,14 @@ def drift_check(
     import numpy as np
     import pandas as pd
 
-    from src.config import PROCESSED_DIR
     from src.data.features import add_domain_features
-    from src.monitoring.drift import DriftMonitor
 
-    drift_path = PROCESSED_DIR / "drift_reference.json"
-    if not drift_path.exists():
-        raise HTTPException(
-            status_code=503,
-            detail="Drift reference not found. Run training pipeline to generate drift_reference.json",
-        )
+    monitor = get_drift_monitor()
 
-    monitor = DriftMonitor.load(drift_path)
+    records = [app.model_dump() for app in applications]
+    X_current = add_domain_features(pd.DataFrame(records))
 
-    X_current = pd.DataFrame([app.model_dump() for app in applications])
-    if X_current.empty:
-        raise HTTPException(status_code=400, detail="Empty batch provided")
-
-    X_current = add_domain_features(X_current)
-
-    results = engine.predict_many([app.model_dump() for app in applications])
+    results = engine.predict_many(records)
     current_scores = np.array([r["default_probability"] for r in results])
 
-    report = monitor.check(X_current, current_scores)
-    return report
+    return monitor.check(X_current, current_scores)

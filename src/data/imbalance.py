@@ -41,7 +41,7 @@ def apply_smote(
     try:
         from imblearn.over_sampling import SMOTE
     except ImportError as exc:  # pragma: no cover - optional dependency
-        raise ImportError(  # noqa: TRY003
+        raise ImportError(
             "imblearn is required for SMOTE. Install imbalanced-learn or avoid SMOTE."
         ) from exc
 

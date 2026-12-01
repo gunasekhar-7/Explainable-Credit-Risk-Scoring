@@ -186,7 +186,7 @@ def test_inference_engine_load_raises_on_missing_artifacts() -> None:
         except RuntimeError as exc:
             assert "No model artifacts" in str(exc)
             return
-    raise AssertionError("Expected RuntimeError when no artifacts exist")  # noqa: TRY003
+    raise AssertionError("Expected RuntimeError when no artifacts exist")
 
 
 def test_build_woe_maps_excludes_degenerate_features() -> None:
@@ -297,7 +297,7 @@ def test_ready_endpoint_state() -> None:
     app_module._engine = None
     try:
         app_module.ready()
-        raise AssertionError("Expected HTTPException 503 before load")  # noqa: TRY003
+        raise AssertionError("Expected HTTPException 503 before load")
     except HTTPException as exc:
         assert exc.status_code == 503
 
@@ -322,7 +322,7 @@ def test_model_info_model_type_reflects_champion() -> None:
     ):
         try:
             app_module.model_info()
-            raise AssertionError("Expected HTTPException 503 when engine unloaded")  # noqa: TRY003
+            raise AssertionError("Expected HTTPException 503 when engine unloaded")
         except HTTPException as exc:
             assert exc.status_code == 503
     app_module._engine = None
@@ -357,7 +357,7 @@ def test_scorecard_empty_feature_guard() -> None:
     scorecard = Scorecard()
     try:
         scorecard.fit(X, y, maps)
-        raise AssertionError("Expected RuntimeError for zero features")  # noqa: TRY003
+        raise AssertionError("Expected RuntimeError for zero features")
     except RuntimeError as exc:
         assert "zero features" in str(exc).lower()
 
@@ -390,7 +390,7 @@ def test_load_missing_artifact_raises_file_not_found() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
             Scorecard.load(tmpdir)
-            raise AssertionError("Expected FileNotFoundError for missing artifact")  # noqa: TRY003
+            raise AssertionError("Expected FileNotFoundError for missing artifact")
         except FileNotFoundError:
             pass
 
@@ -560,7 +560,7 @@ def test_api_key_auth_and_rate_limit() -> None:
         except HTTPException as exc:
             assert exc.status_code == 401
             return
-        raise AssertionError(f"expected 401 for {key!r}")  # noqa: TRY003
+        raise AssertionError(f"expected 401 for {key!r}")
 
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("API_KEYS", None)

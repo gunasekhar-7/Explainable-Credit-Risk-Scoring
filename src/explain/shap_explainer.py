@@ -19,28 +19,42 @@ class ShapExplainer:
         self.feature_names = feature_names
         self.background = background
         self._explainer = None
-        self._background_shap: np.ndarray | None = None
 
     @property
     def explainer(self):
         if self._explainer is None:
-            self._explainer = shap.TreeExplainer(self.model)
+            if self.background is not None:
+                self._explainer = shap.TreeExplainer(
+                    self.model,
+                    data=self.background,
+                    feature_perturbation="interventional",
+                )
+            else:
+                self._explainer = shap.TreeExplainer(self.model)
         return self._explainer
 
     def set_background(self, background: pd.DataFrame) -> ShapExplainer:
-        """Store a background dataset and precompute its SHAP values for speed."""
+        """Store a background dataset and rebuild the interventional TreeExplainer."""
         self.background = background.copy()
-        self._background_shap = np.asarray(self.explainer.shap_values(self.background))
+        self._explainer = shap.TreeExplainer(
+            self.model,
+            data=self.background,
+            feature_perturbation="interventional",
+        )
         return self
 
     def shap_values(self, X: pd.DataFrame) -> np.ndarray:
-        return np.asarray(self.explainer.shap_values(X))
+        raw = self.explainer.shap_values(X)
+        if isinstance(raw, list):
+            raw = raw[-1]
+        arr = np.asarray(raw, dtype=float)
+        if arr.ndim == 3:
+            arr = arr[:, :, -1]
+        return arr
 
     def expected_value(self) -> float:
-        ev = self.explainer.expected_value
-        if isinstance(ev, list):
-            return float(ev[1])
-        return float(ev)
+        ev = np.asarray(self.explainer.expected_value, dtype=float).ravel()
+        return float(ev[-1])
 
     def global_importance(self, X: pd.DataFrame) -> pd.DataFrame:
         """Mean |SHAP| per feature (global feature importance)."""

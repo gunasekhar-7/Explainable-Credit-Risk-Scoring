@@ -54,10 +54,10 @@ def assert_artifact_trusted(path: Path) -> None:
         RuntimeError: the artifact does not match its recorded checksum.
     """
     if not path.exists():
-        raise FileNotFoundError(f"Model artifact not found: {path}")  # noqa: TRY003
+        raise FileNotFoundError(f"Model artifact not found: {path}")
     status = checksum_status(path)
     if status == "mismatch":
-        raise RuntimeError(  # noqa: TRY003
+        raise RuntimeError(
             f"Checksum mismatch for {path}: artifact bytes do not match their .sha256 "
             "sidecar. Refusing to deserialize a possibly tampered pickle."
         )
