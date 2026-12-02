@@ -1,5 +1,7 @@
 # Explainable Credit Risk Scoring
 
+[![GitHub](https://img.shields.io/badge/GitHub-gunasekhar--7%2FExplainable--Credit--Risk--Scoring-181717?logo=github)](https://github.com/gunasekhar-7/Explainable-Credit-Risk-Scoring)
+
 End-to-end ML pipeline for credit risk scoring on the Home Credit Default Risk dataset. Demonstrates a hybrid modeling approach: an interpretable Logistic Regression scorecard (WoE/IV transformations) alongside a high-performance XGBoost model, with SHAP explainability bridging black-box predictions to regulatory requirements. Experiments tracked via MLflow; predictions exposed through a FastAPI API.
 
 ## Problem
@@ -163,6 +165,10 @@ Each reason code names **which bin** the applicant fell into, not just the colum
 
 **Honest coverage.** On the 600-row synthetic sample (420 train / 90 val / 90 test) the champion selects 4 features, so 5 of the 19 request fields can move a score and 14 cannot. Relaxing the IV threshold to force more features in was measured and degraded AUC, so the selection stands and the split is disclosed instead of implied. With the full Home Credit dataset far more features clear selection.
 
+## Repository
+
+<https://github.com/gunasekhar-7/Explainable-Credit-Risk-Scoring>
+
 ## License
 
-MIT"# Explainable-Credit-Risk-Scoring" 
+MIT 
